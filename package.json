@@ -1,0 +1,22 @@
+{
+  "name": "repolens",
+  "version": "0.1.0",
+  "private": true,
+  "description": "RepoLens - AI software analysis for GitHub repositories",
+  "scripts": {
+    "build": "vite build",
+    "start": "node server/index.js",
+    "dev": "node server/index.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.19.2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "tar": "^7.5.24"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "vite": "^5.4.11"
+  }
+}

@@ -1,0 +1,8 @@
+node_modules
+server/data/*.json
+.env
+.env.local
+.DS_Store
+*.log
+# dist/ is committed on purpose: the built frontend ships with the repo so a
+# fresh clone runs with npm install && npm start, no build step.
