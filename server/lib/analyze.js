@@ -16,18 +16,19 @@ const { buildDependencies, checkDependencies } = require('./vulns');
 const { scanHistory } = require('./gitHistory');
 const { computeRisk, buildRemediation } = require('./risk');
 const { buildReview } = require('./review');
+const { userError } = require('./util');
 
 async function analyzeRepo(repoUrl) {
   const parsed = parseRepoUrl(repoUrl);
   if (!parsed) {
-    throw new Error('That does not look like a GitHub repository URL. Use https://github.com/owner/repo.');
+    throw userError('That does not look like a GitHub repository URL. Use https://github.com/owner/repo.', 400);
   }
 
   const startedAt = Date.now();
   const { meta, files, skipped, truncated } = await fetchRepo(parsed.owner, parsed.repo);
 
   if (files.length === 0) {
-    throw new Error('No analysable source files were found in this repository.');
+    throw userError('No analysable source files were found in this repository.', 422);
   }
 
   const languages = analyzeLanguages(files);
@@ -40,7 +41,7 @@ async function analyzeRepo(repoUrl) {
   // Advisory lookups and the history clone are independent: run them together.
   const [vulnerabilities, history] = await Promise.all([
     checkDependencies(dependencyList),
-    scanHistory(meta.fullName)
+    scanHistory(meta.fullName, { sizeKb: meta.sizeKb })
   ]);
 
   const secrets = {

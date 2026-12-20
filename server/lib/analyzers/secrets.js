@@ -88,9 +88,13 @@ function shannonEntropy(text) {
   return entropy;
 }
 
+// Reveal as little as possible: only the last two characters, enough for
+// the owner to recognise which credential it is, not enough to help guess
+// or correlate the rest.
 function mask(value) {
-  if (value.length <= 8) return '*'.repeat(value.length);
-  return value.slice(0, 4) + '*'.repeat(Math.min(value.length - 8, 20)) + value.slice(-4);
+  const text = String(value || '');
+  if (text.length <= 8) return '*'.repeat(text.length);
+  return '*'.repeat(Math.min(text.length - 2, 20)) + text.slice(-2);
 }
 
 function scanSecrets(files) {

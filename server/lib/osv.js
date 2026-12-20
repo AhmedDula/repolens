@@ -1,7 +1,11 @@
 // OSV.dev client: the public vulnerability database behind GitHub advisories,
 // PyPA advisories and the NVD mirrors. No API key needed.
 
+const { fetchWithTimeout } = require('./util');
+
 const OSV_API = 'https://api.osv.dev/v1';
+const OSV_TIMEOUT_MS = 30000;
+const CACHE_MAX = 500;
 const cache = new Map();
 
 const WEIGHTS = {
@@ -93,11 +97,11 @@ function severityOf(vuln) {
 }
 
 async function postJson(path, body, attempt = 0) {
-  const res = await fetch(OSV_API + path, {
+  const res = await fetchWithTimeout(OSV_API + path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'User-Agent': 'RepoLens' },
     body: JSON.stringify(body)
-  });
+  }, OSV_TIMEOUT_MS);
 
   if (res.status === 429 && attempt < 2) {
     await new Promise((resolve) => setTimeout(resolve, 1500 * (attempt + 1)));
@@ -120,11 +124,14 @@ async function queryPackage(query) {
 
 async function getVuln(id) {
   if (cache.has(id)) return cache.get(id);
-  const res = await fetch(OSV_API + '/vulns/' + encodeURIComponent(id), {
+  const res = await fetchWithTimeout(OSV_API + '/vulns/' + encodeURIComponent(id), {
     headers: { 'User-Agent': 'RepoLens' }
-  });
+  }, OSV_TIMEOUT_MS);
   if (!res.ok) throw new Error('OSV advisory fetch failed for ' + id + ': ' + res.status);
   const data = await res.json();
+  // Bounded cache: advisories are small, but a long-running server should
+  // not accumulate them forever.
+  if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
   cache.set(id, data);
   return data;
 }

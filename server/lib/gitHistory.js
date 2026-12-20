@@ -9,10 +9,12 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { RULES, looksLikePlaceholder, mask, LOCKFILES } = require('./analyzers/secrets');
+const { isValidOwner, isValidRepo } = require('./github');
+const { config } = require('./config');
 
 const MAX_COMMITS = 800;
 const MAX_BUFFER = 80 * 1024 * 1024;
-const CLONE_TIMEOUT_MS = 180000;
+const CLONE_TIMEOUT_MS = 120000;
 const LOG_TIMEOUT_MS = 120000;
 
 const SUSPICIOUS_PATHS = [
@@ -26,6 +28,25 @@ const SUSPICIOUS_PATHS = [
   { pattern: /(^|\/)service[-_]?account.*\.json$/i, label: 'service account key' }
 ];
 
+// Only what git needs to reach github.com: PATH, a scratch HOME, and the
+// operator's proxy/CA settings (required on proxied networks). API keys and
+// every other server secret stay out of the child process.
+function gitEnv() {
+  const env = {
+    PATH: process.env.PATH || '/usr/bin:/bin',
+    HOME: os.tmpdir(),
+    LANG: 'C',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_ASKPASS: 'echo',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null'
+  };
+  for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'GIT_SSL_CAINFO', 'SSL_CERT_FILE']) {
+    if (process.env[name]) env[name] = process.env[name];
+  }
+  return env;
+}
+
 function exec(command, args, options = {}) {
   return new Promise((resolve, reject) => {
     execFile(
@@ -34,7 +55,11 @@ function exec(command, args, options = {}) {
       {
         maxBuffer: options.maxBuffer || MAX_BUFFER,
         timeout: options.timeout || CLONE_TIMEOUT_MS,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'echo' }
+        // Minimal environment: the clone target is untrusted input, and the
+        // child process must never inherit API keys or other server secrets.
+        // System/global git config is disabled so no local config (hooks,
+        // credential helpers, protocol rewrites) can influence the clone.
+        env: gitEnv()
       },
       (error, stdout, stderr) => {
         if (error) {
@@ -71,12 +96,46 @@ function scanLine(line, file) {
   return hits;
 }
 
+function historyUnavailable(message) {
+  return {
+    available: false,
+    commitsTotal: 0,
+    commitsScanned: 0,
+    truncated: false,
+    findings: [],
+    total: 0,
+    bySeverity: { critical: 0, high: 0, medium: 0, low: 0 },
+    pathFindings: [],
+    error: message
+  };
+}
+
 async function scanHistory(repoFullName, options = {}) {
-  const url = options.cloneUrl || 'https://github.com/' + repoFullName + '.git';
+  const parts = String(repoFullName || '').split('/');
+  if (parts.length !== 2 || !isValidOwner(parts[0]) || !isValidRepo(parts[1])) {
+    return historyUnavailable('History was not scanned: invalid repository name.');
+  }
+
+  // A bare clone of a huge repository can fill the disk before the timeout
+  // fires. When GitHub metadata reported a size, refuse oversized history
+  // scans and say so in the report instead of failing silently.
+  const maxRepoKb = config.limits.historyMaxRepoMb * 1024;
+  if (options.sizeKb && options.sizeKb > maxRepoKb) {
+    return historyUnavailable(
+      'History was not scanned: the repository is about ' + Math.round(options.sizeKb / 1024) +
+      ' MB, over the ' + config.limits.historyMaxRepoMb + ' MB history-scan limit (HISTORY_MAX_REPO_MB).'
+    );
+  }
+
+  const url = 'https://github.com/' + parts[0] + '/' + parts[1] + '.git';
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'repolens-git-'));
 
   try {
-    await exec('git', ['clone', '--bare', '--quiet', '--no-tags', url, dir], { timeout: CLONE_TIMEOUT_MS });
+    await exec('git', [
+      '-c', 'protocol.allow=never',
+      '-c', 'protocol.https.allow=always',
+      'clone', '--bare', '--quiet', '--no-tags', '--', url, dir
+    ], { timeout: CLONE_TIMEOUT_MS });
 
     const commitCount = Number(
       (await exec('git', ['-C', dir, 'rev-list', '--all', '--no-merges', '--count'])).trim()
@@ -184,21 +243,13 @@ async function scanHistory(repoFullName, options = {}) {
       error: null
     };
   } catch (err) {
-    const message = String(err.message || err);
-    const friendly = /not found|ENOENT/i.test(message)
+    // Git stderr can contain local paths and clone details; log it on the
+    // server and give the report a plain explanation instead.
+    console.error('History scan failed for ' + repoFullName + ': ' + String(err.message || err).split('\n')[0]);
+    const friendly = /not found|ENOENT/i.test(String(err.message || err))
       ? 'git is not installed on this machine, so history could not be scanned'
-      : message;
-    return {
-      available: false,
-      commitsTotal: 0,
-      commitsScanned: 0,
-      truncated: false,
-      findings: [],
-      total: 0,
-      bySeverity: { critical: 0, high: 0, medium: 0, low: 0 },
-      pathFindings: [],
-      error: friendly
-    };
+      : 'History could not be scanned (clone failed or timed out). Working-tree findings are unaffected.';
+    return historyUnavailable(friendly);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
