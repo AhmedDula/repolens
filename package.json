@@ -1,22 +1,26 @@
 {
   "name": "repolens",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "RepoLens - AI software analysis for GitHub repositories",
+  "description": "RepoLens - vulnerability and risk review for public GitHub repositories",
   "scripts": {
     "build": "vite build",
     "start": "node server/index.js",
-    "dev": "node server/index.js"
+    "dev": "node server/index.js",
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
     "cors": "^2.8.5",
     "express": "^4.19.2",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "tar": "^7.5.24"
+    "tar": "^8.1.10"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.3.4",
-    "vite": "^5.4.11"
+    "vite": "^6.4.6"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

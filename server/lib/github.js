@@ -9,6 +9,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const tar = require('tar');
+const { userError, fetchWithTimeout, readBufferWithLimit } = require('./util');
 
 const API = 'https://api.github.com';
 const CODELOAD = 'https://codeload.github.com';
@@ -31,14 +32,47 @@ const SKIP_EXT = new Set([
 const MAX_FILES = 700;
 const MAX_FILE_BYTES = 200 * 1024;
 const MAX_ARCHIVE_BYTES = 80 * 1024 * 1024;
+// Caps on the extracted tree, not just the compressed download: a small
+// archive can expand into gigabytes (decompression bomb).
+const MAX_EXTRACTED_BYTES = 250 * 1024 * 1024;
+const MAX_ENTRIES = 20000;
+const METADATA_TIMEOUT_MS = 10000;
+const ARCHIVE_TIMEOUT_MS = 60000;
+const TREE_TIMEOUT_MS = 15000;
+
+// GitHub owner names: alphanumeric and single hyphens, no leading/trailing
+// hyphen, max 39 chars. Repository names: alphanumeric plus . _ -, max 100
+// chars, never "." or "..". Anything else is rejected before the values are
+// concatenated into downstream URLs or a git clone argument.
+const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
+
+function isValidOwner(owner) {
+  return OWNER_RE.test(String(owner || ''));
+}
+
+function isValidRepo(repo) {
+  const name = String(repo || '');
+  return REPO_RE.test(name) && name !== '.' && name !== '..' && !name.endsWith('.git');
+}
 
 function parseRepoUrl(input) {
   const text = String(input || '').trim();
+  if (!text || text.length > 300) return null;
   const match = text.match(
-    /^(?:https?:\/\/)?(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+?)(?:\.git)?(?:[\/#?].*)?$/i
+    /^(?:https:\/\/)?(?:www\.)?github\.com\/([^/\s?#]+)\/([^/\s?#]+?)(?:\.git)?(?:\/(?:tree|blob|commits?|releases?|issues|pulls?)(?:\/[^\s?#]*)?)?(?:[?#].*)?$/i
   );
   if (!match) return null;
-  return { owner: match[1], repo: match[2] };
+  let owner;
+  let repo;
+  try {
+    owner = decodeURIComponent(match[1]);
+    repo = decodeURIComponent(match[2]);
+  } catch (err) {
+    return null;
+  }
+  if (!isValidOwner(owner) || !isValidRepo(repo)) return null;
+  return { owner, repo };
 }
 
 function isSkippedPath(filePath) {
@@ -56,16 +90,18 @@ function isSkippedPath(filePath) {
 
 async function fetchMetadata(owner, repo) {
   try {
-    const res = await fetch(API + '/repos/' + owner + '/' + repo, {
-      headers: { 'User-Agent': 'RepoLens', Accept: 'application/vnd.github+json' }
-    });
-    if (res.status === 404) throw new Error('Repository not found. Check the URL, or it may be private.');
+    const res = await fetchWithTimeout(
+      API + '/repos/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo),
+      { headers: { 'User-Agent': 'RepoLens', Accept: 'application/vnd.github+json' } },
+      METADATA_TIMEOUT_MS
+    );
+    if (res.status === 404) throw userError('Repository not found. Check the URL, or it may be private.', 404);
     if (!res.ok) return null;
     const meta = await res.json();
-    if (meta.private) throw new Error('Repository is private.');
+    if (meta.private) throw userError('Repository is private.', 404);
     return meta;
   } catch (err) {
-    if (String(err.message).startsWith('Repository')) throw err;
+    if (err.expose) throw err;
     return null;
   }
 }
@@ -114,23 +150,21 @@ function metaFrom(owner, repo, meta) {
 
 // Download the default-branch tarball and read the files out of it.
 async function filesFromTarball(owner, repo) {
-  const res = await fetch(CODELOAD + '/' + owner + '/' + repo + '/tar.gz/HEAD', {
-    headers: { 'User-Agent': 'RepoLens' },
-    redirect: 'follow'
-  });
+  const res = await fetchWithTimeout(
+    CODELOAD + '/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo) + '/tar.gz/HEAD',
+    { headers: { 'User-Agent': 'RepoLens' }, redirect: 'follow' },
+    ARCHIVE_TIMEOUT_MS
+  );
 
-  if (res.status === 404) throw new Error('Repository not found. Check the URL, or it may be private.');
+  if (res.status === 404) throw userError('Repository not found. Check the URL, or it may be private.', 404);
   if (!res.ok) throw new Error('Could not download the repository archive (' + res.status + ').');
 
   const length = Number(res.headers.get('content-length') || 0);
   if (length > MAX_ARCHIVE_BYTES) {
-    throw new Error('Repository archive is too large for this prototype (' + Math.round(length / 1048576) + ' MB).');
+    throw userError('Repository archive is too large to analyse (' + Math.round(length / 1048576) + ' MB, limit 80 MB).', 413);
   }
 
-  const buffer = Buffer.from(await res.arrayBuffer());
-  if (buffer.length > MAX_ARCHIVE_BYTES) {
-    throw new Error('Repository archive is too large for this prototype.');
-  }
+  const buffer = await readBufferWithLimit(res, MAX_ARCHIVE_BYTES, 'Repository archive');
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'repolens-tar-'));
   const archive = path.join(dir, 'repo.tar.gz');
@@ -139,15 +173,38 @@ async function filesFromTarball(owner, repo) {
   try {
     fs.writeFileSync(archive, buffer);
     fs.mkdirSync(outDir, { recursive: true });
-    await tar.x({ file: archive, cwd: outDir, strip: 1 });
+
+    // The archive is untrusted input. Only regular files and directories
+    // inside the target tree are extracted: absolute paths, ".." segments,
+    // symlinks and hardlinks are dropped, and the extracted size/entry
+    // count are capped so a crafted archive cannot fill the disk.
+    let entryCount = 0;
+    let extractedBytes = 0;
+    await tar.x({
+      file: archive,
+      cwd: outDir,
+      strip: 1,
+      preservePaths: false,
+      filter: (entryPath, entry) => {
+        entryCount += 1;
+        if (entryCount > MAX_ENTRIES) return false;
+        if (entry.type !== 'File' && entry.type !== 'Directory') return false;
+        const normalized = String(entryPath).replace(/\\/g, '/');
+        if (normalized.startsWith('/') || normalized.split('/').includes('..')) return false;
+        extractedBytes += entry.size || 0;
+        if (extractedBytes > MAX_EXTRACTED_BYTES) return false;
+        return true;
+      }
+    });
 
     const files = [];
     const entries = fs.readdirSync(outDir, { recursive: true, withFileTypes: true });
 
     for (const entry of entries) {
-      if (!entry.isFile()) continue;
+      if (!entry.isFile() || entry.isSymbolicLink()) continue;
       const full = path.join(entry.parentPath || entry.path, entry.name);
       const relative = path.relative(outDir, full).split(path.sep).join('/');
+      if (relative.startsWith('..') || path.isAbsolute(relative)) continue;
       if (isSkippedPath(relative)) continue;
 
       const stat = fs.statSync(full);
@@ -169,9 +226,11 @@ async function filesFromTarball(owner, repo) {
 // Fallback when the archive cannot be used: walk the tree through the REST API.
 async function filesFromTree(owner, repo, branch) {
   const { mapLimit } = require('./util');
-  const treeRes = await fetch(
-    API + '/repos/' + owner + '/' + repo + '/git/trees/' + (branch || 'HEAD') + '?recursive=1',
-    { headers: { 'User-Agent': 'RepoLens', Accept: 'application/vnd.github+json' } }
+  const treeRes = await fetchWithTimeout(
+    API + '/repos/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo) +
+      '/git/trees/' + String(branch || 'HEAD').split('/').map(encodeURIComponent).join('/') + '?recursive=1',
+    { headers: { 'User-Agent': 'RepoLens', Accept: 'application/vnd.github+json' } },
+    TREE_TIMEOUT_MS
   );
   if (!treeRes.ok) throw new Error('GitHub API returned ' + treeRes.status + '. Try again in a moment.');
   const tree = await treeRes.json();
@@ -181,9 +240,11 @@ async function filesFromTree(owner, repo, branch) {
     .slice(0, MAX_FILES);
 
   const contents = await mapLimit(candidates, 8, async (node) => {
-    const res = await fetch(
-      RAW + '/' + owner + '/' + repo + '/' + (branch || 'HEAD') + '/' + node.path.split('/').map(encodeURIComponent).join('/'),
-      { headers: { 'User-Agent': 'RepoLens' } }
+    const res = await fetchWithTimeout(
+      RAW + '/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo) + '/' +
+        String(branch || 'HEAD').split('/').map(encodeURIComponent).join('/') + '/' + node.path.split('/').map(encodeURIComponent).join('/'),
+      { headers: { 'User-Agent': 'RepoLens' } },
+      TREE_TIMEOUT_MS
     ).catch(() => null);
     if (!res || !res.ok) return null;
     const text = await res.text();
@@ -205,7 +266,7 @@ async function fetchRepo(owner, repo) {
   try {
     files = await filesFromTarball(owner, repo);
   } catch (err) {
-    if (/not found|private/i.test(err.message)) throw err;
+    if (err.expose) throw err;
     source = 'api-tree';
     const result = await filesFromTree(owner, repo, repoMeta.defaultBranch);
     files = result.files;
@@ -221,4 +282,4 @@ async function fetchRepo(owner, repo) {
   };
 }
 
-module.exports = { parseRepoUrl, fetchRepo };
+module.exports = { parseRepoUrl, fetchRepo, isValidOwner, isValidRepo };

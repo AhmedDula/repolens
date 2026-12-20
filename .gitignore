@@ -1,8 +1,10 @@
 node_modules
-server/data/*.json
+server/data/
 .env
-.env.local
+.env.*
+!.env.example
 .DS_Store
 *.log
+coverage/
 # dist/ is committed on purpose: the built frontend ships with the repo so a
 # fresh clone runs with npm install && npm start, no build step.
